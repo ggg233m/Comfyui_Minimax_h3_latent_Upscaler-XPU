@@ -852,7 +852,7 @@ def load_model(name, device, precision):
     cache_key = f"{name}::{backend_lbl}::{precision}"
     if cache_key in MODEL_CACHE:
         model = MODEL_CACHE[cache_key]
-        return model.to(device, non_blocking=True)
+        return model.to(device, non_blocking=(getattr(device, "type", None) != "xpu"))
 
     try:
         path = folder_paths.get_full_path_or_raise(_LATENT_UPSCALE_FOLDER, name)
@@ -1117,15 +1117,18 @@ class MinimaxH3LatentUpscalerNode2D(io.ComfyNode):
         if was_4d:
             out = out.squeeze(2)
 
-        out = out.to(device="cpu", dtype=orig_dtype, non_blocking=True)
+        nb = dev.type != "xpu"
+        out = out.to(device="cpu", dtype=orig_dtype, non_blocking=nb)
 
         # 4. VRAM Management
-        if dev.type == "cuda":
+        if dev.type in ("cuda", "xpu"):
             if force_unload:
-                model.to("cpu", non_blocking=True)
+                model.to("cpu", non_blocking=nb)
                 print("[MinimaxH3-2D] ✅ Model offloaded to CPU. VRAM released.")
             if HAS_COMFY_MM:
                 mm.soft_empty_cache()
+            elif dev.type == "xpu":
+                torch.xpu.empty_cache()
             else:
                 torch.cuda.empty_cache()
             gc.collect()

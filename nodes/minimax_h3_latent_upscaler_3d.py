@@ -119,6 +119,12 @@ def _resolve_device(backend):
         return torch.device("cuda")
     if backend == "cuda":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if backend == "xpu":
+        # Intel Arc / XPU: Conv3d, ConvTranspose3d, trilinear interpolate and
+        # GroupNorm all have native XPU kernels, so the network runs unmodified.
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            return torch.device("xpu")
+        return torch.device("cpu")
     raise ValueError(f"Unsupported device backend: {backend}")
 
 def _backend_label(device):
@@ -126,6 +132,11 @@ def _backend_label(device):
         return f"ROCm/HIP {torch.version.hip}"
     if device.type == "cuda":
         return f"CUDA {getattr(torch.version, 'cuda', None) or 'unknown'}"
+    if device.type == "xpu":
+        try:
+            return f"XPU {torch.xpu.get_device_name(0)}"
+        except Exception:
+            return "XPU"
     return "CPU"
 
 # ==========================================
@@ -419,7 +430,7 @@ def load_model(name, device, precision):
     cache_key = f"{name}::{backend_lbl}::{precision}"
     if cache_key in MODEL_CACHE:
         model = MODEL_CACHE[cache_key]
-        return model.to(device, non_blocking=True)
+        return model.to(device, non_blocking=(getattr(device, "type", None) != "xpu"))
 
     try:
         path = folder_paths.get_full_path_or_raise(_LATENT_UPSCALE_FOLDER, name)
@@ -506,7 +517,7 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
                                          "Disable if you run this node repeatedly to avoid reload overhead."),
 
                 # ---- 硬件 / 精度选项组 ----
-                io.Combo.Input("device", options=["cuda", "rocm", "cpu"], default="cuda"),
+                io.Combo.Input("device", options=["cuda", "rocm", "xpu", "cpu"], default="cuda"),
                 io.Combo.Input("precision", options=["fp32", "fp16", "bf16"], default="fp16"),
             ],
             outputs=[
@@ -594,15 +605,20 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
         if was_4d:
             out = out.squeeze(2)
 
-        out = out.to(device="cpu", dtype=orig_dtype, non_blocking=True)
+        # On XPU, .to("cpu", non_blocking=True) allocates pinned host USM (WDDM Shared GPU memory)
+        # that stays permanently counted against AIMDO's 512 MiB nonlocal_usage threshold while cached.
+        nb = dev.type != "xpu"
+        out = out.to(device="cpu", dtype=orig_dtype, non_blocking=nb)
 
         # 4. VRAM Management
-        if dev.type == "cuda":
+        if dev.type in ("cuda", "xpu"):
             if force_unload:
-                model.to("cpu", non_blocking=True)
+                model.to("cpu", non_blocking=nb)
                 print("[MinimaxH3-3D] ✅ Model offloaded to CPU. VRAM released.")
             if HAS_COMFY_MM:
                 mm.soft_empty_cache()
+            elif dev.type == "xpu":
+                torch.xpu.empty_cache()
             else:
                 torch.cuda.empty_cache()
             gc.collect()
